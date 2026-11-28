@@ -10,13 +10,13 @@ from documind.ai.redact import redact_text
 
 
 def test_ai_candidate_location_from_redacted_text() -> None:
-    text = "경력 ?�약: ?�락�?010-1234-5678, ?�메??test@example.com ?�니??"
+    text = "경력 요약: 연락처 010-1234-5678, 이메일 test@example.com 입니다."
     redacted = redact_text(text)
     snippet = redacted[8:26]
     result = {
         "category": "logic",
         "subtype": "AI_CHECK",
-        "message": "?�락�??�식???�인?�세??",
+        "message": "연락처 형식을 확인하세요.",
         "evidence_snippet": snippet,
     }
 

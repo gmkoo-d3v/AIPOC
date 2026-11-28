@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import hashlib
 import html
+import math
 import os
 import tempfile
 import time
@@ -1857,9 +1858,11 @@ def _rag_where_filter(
 ) -> dict:
     if is_admin:
         return {
-            "file_hash": file_hash,
-            "lang": lang,
-            "embedding_provider": embedding_provider,
+            "$and": [
+                {"file_hash": file_hash},
+                {"lang": lang},
+                {"embedding_provider": embedding_provider},
+            ]
         }
     return {"owner_key": owner_key}
 
@@ -2072,9 +2075,10 @@ def _distance_to_score(distance: float | None) -> float:
         dist = float(distance)
     except (TypeError, ValueError):
         return 0.0
-    if dist <= 1.0:
-        return 1.0 - dist
-    return 1.0 / (1.0 + dist)
+    if not math.isfinite(dist):
+        return 0.0
+    # The document RAG collection uses cosine distance (1 - cosine similarity).
+    return max(-1.0, min(1.0, 1.0 - dist))
 
 
 def _search_chroma(
@@ -2094,9 +2098,10 @@ def _search_chroma(
             query_embeddings=query_embeddings,
             n_results=per_query,
             where=where_filter,
-            include=["documents", "metadatas", "distances", "ids"],
+            include=["documents", "metadatas", "distances"],
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("RAG vector search failed (%s)", type(exc).__name__)
         return []
     if not isinstance(results, dict):
         return []
@@ -2472,8 +2477,9 @@ def _cleanup_rag_ttl(collection, days: int) -> int:
         return 0
     cutoff = time.time() - (days * 86400)
     try:
-        results = collection.get(include=["metadatas", "ids"])
-    except Exception:
+        results = collection.get(include=["metadatas"])
+    except Exception as exc:
+        logger.warning("RAG expiry lookup failed (%s)", type(exc).__name__)
         return 0
     ids = results.get("ids") or []
     metas = results.get("metadatas") or []
@@ -2494,7 +2500,8 @@ def _cleanup_rag_ttl(collection, days: int) -> int:
     if delete_ids:
         try:
             collection.delete(ids=delete_ids)
-        except Exception:
+        except Exception as exc:
+            logger.warning("RAG expiry deletion failed (%s)", type(exc).__name__)
             return 0
     return len(delete_ids)
 

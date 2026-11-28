@@ -105,13 +105,24 @@ def _get_embedder(provider: str):
         return embedder
 
 
+class _EmptyEmbedding(Exception):
+    """An empty provider response is retryable and must not enter the LRU cache."""
+
+
 @lru_cache(maxsize=512)
-def _embed_text(provider: str, text: str) -> tuple[float, ...]:
+def _cached_embedding(provider: str, text: str) -> tuple[float, ...]:
     embedder = _get_embedder(provider)
     embeddings = embedder.embed_texts([text])
     if not embeddings or not embeddings[0]:
-        return tuple()
+        raise _EmptyEmbedding
     return tuple(embeddings[0])
+
+
+def _embed_text(provider: str, text: str) -> tuple[float, ...]:
+    try:
+        return _cached_embedding(provider, text)
+    except _EmptyEmbedding:
+        return ()
 
 
 def _mask_pii(text: str) -> str:
@@ -206,6 +217,7 @@ def retrieve_best_practices(
     if not original_text or not original_text.strip():
         return []
 
+    embedding_provider = embedding_provider or get_default_embedding_provider()
     masked_query = _mask_pii(original_text.strip())
     collection = _get_collection(collection_name, provider=embedding_provider)
 
@@ -213,9 +225,10 @@ def retrieve_best_practices(
         try:
             return collection.get(
                 where=where_filter,
-                include=["documents", "metadatas", "ids"],
+                include=["documents", "metadatas"],
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("Best practice lookup failed (%s)", type(exc).__name__)
             return None
 
     where = {"target_level": target_level} if target_level else None
@@ -247,7 +260,6 @@ def retrieve_best_practices(
 
     embedding_scores: dict[str, float] = {}
     embedding_norm: dict[str, float] = {}
-    embedding_provider = embedding_provider or get_default_embedding_provider()
     query_embedding = _embed_text(embedding_provider, masked_query)
     if query_embedding:
         try:
@@ -255,7 +267,7 @@ def retrieve_best_practices(
                 query_embeddings=[list(query_embedding)],
                 n_results=min(len(ids), max(n * 4, 12)),
                 where=where,
-                include=["distances", "ids"],
+                include=["distances"],
             )
             q_ids = query.get("ids", [[]])[0]
             distances = query.get("distances", [[]])[0]
@@ -266,8 +278,8 @@ def retrieve_best_practices(
                 norms = _normalize_scores(list(embedding_scores.values()))
                 for doc_id, norm_score in zip(embedding_scores.keys(), norms):
                     embedding_norm[doc_id] = norm_score
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Vector search failed, using BM25 (%s)", type(exc).__name__)
 
     scored: list[tuple[float, int]] = []
     for idx, doc_id in enumerate(ids):

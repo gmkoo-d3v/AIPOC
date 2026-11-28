@@ -22,8 +22,8 @@ class TestSchema(unittest.TestCase):
     def test_report_schema_roundtrip(self) -> None:
         i18n = IssueI18n(
             ko=IssueText(
-                message="±ä ¹®Àå °¨Áö.",
-                suggestion="¹®ÀåÀ» ´õ Âª°Ô ºĞ¸®ÇÏ¼¼¿ä.",
+                message="ê¸´ ë¬¸ì¥ ê°ì§€.",
+                suggestion="ë¬¸ì¥ì„ ë” ì§§ê²Œ ë¶„ë¦¬í•˜ì„¸ìš”.",
             ),
             en=IssueText(
                 message="Long sentence detected.",

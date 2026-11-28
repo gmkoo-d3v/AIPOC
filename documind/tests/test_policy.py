@@ -13,7 +13,7 @@ from documind.schema import Issue, IssueI18n, IssueText, Location
 class TestIssuePolicies(unittest.TestCase):
     def _make_issue(self, kind: str, severity: str) -> Issue:
         i18n = IssueI18n(
-            ko=IssueText(message="메시지", suggestion="?�본 ?�안"),
+            ko=IssueText(message="메시지", suggestion="원본 제안"),
             en=IssueText(message="Message", suggestion="Original suggestion"),
         )
         return Issue(
@@ -40,7 +40,7 @@ class TestIssuePolicies(unittest.TestCase):
             [issue],
             page_profiles,
             language="ko",
-            pages=[{"page_number": 1, "text": "?�플 ?�스??}],
+            pages=[{"page_number": 1, "text": "샘플 텍스트"}],
         )
         self.assertEqual(issue.kind, "NOTE")
         self.assertIsNone(issue.subtype)

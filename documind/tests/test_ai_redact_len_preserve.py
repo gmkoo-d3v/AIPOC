@@ -10,7 +10,7 @@ from documind.ai.redact import redact_text
 
 
 def test_redact_length_preserved() -> None:
-    text = "?�락�?010-1234-5678 ?�메??test@example.com 주�?번호 900101-1234567"
+    text = "연락처 010-1234-5678 이메일 test@example.com 주민번호 900101-1234567"
     redacted = redact_text(text)
 
     assert len(redacted) == len(text)

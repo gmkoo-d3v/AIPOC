@@ -11,12 +11,12 @@ from documind.profile.classify import classify_text
 
 class TestProfileClassifier(unittest.TestCase):
     def test_classify_consent(self) -> None:
-        text = "°³ÀÎÁ¤º¸ Ã³¸®¹æÄ§ ¹× Á¦3ÀÚ Á¦°ø, º¸À¯ ¹× ÀÌ¿ë ±â°£¿¡ °üÇÑ µ¿ÀÇ¼­"
+        text = "ê°œì¸ì •ë³´ ì²˜ë¦¬ë°©ì¹¨ ë° ì œ3ìž ì œê³µ, ë³´ìœ  ë° ì´ìš© ê¸°ê°„ì— ê´€í•œ ë™ì˜ì„œ"
         profile = classify_text(text)
         self.assertEqual(profile["type"], "CONSENT")
 
     def test_classify_resume(self) -> None:
-        text = "ÀÌ·Â¼­ ÀÚ±â¼Ò°³¼­ Áö¿ø¼­: ¼º¸í, ¿¬¶ôÃ³, ÇÐ·Â, °æ·Â, ÇÁ·ÎÁ§Æ®, ±â¼ú½ºÅÃ"
+        text = "ì´ë ¥ì„œ ìžê¸°ì†Œê°œì„œ ì§€ì›ì„œ: ì„±ëª…, ì—°ë½ì²˜, í•™ë ¥, ê²½ë ¥, í”„ë¡œì íŠ¸, ê¸°ìˆ ìŠ¤íƒ"
         profile = classify_text(text)
         self.assertEqual(profile["type"], "RESUME")
 

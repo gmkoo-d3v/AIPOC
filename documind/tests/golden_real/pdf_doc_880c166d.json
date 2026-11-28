@@ -67,10 +67,10 @@
     "56": "UNCERTAIN",
     "57": "RESUME",
     "58": "RESUME",
-    "59": "RESUME",
+    "59": "UNCERTAIN",
     "60": "UNCERTAIN",
     "61": "UNCERTAIN",
-    "62": "TERMS",
+    "62": "UNCERTAIN",
     "63": "UNCERTAIN",
     "64": "UNCERTAIN"
   },
@@ -133,12 +133,12 @@
     "56": 0.2,
     "57": 1.0,
     "58": 1.0,
-    "59": 1.0,
+    "59": 0.2,
     "60": 0.2,
     "61": 0.2,
-    "62": 1.0,
+    "62": 0.2,
     "63": 0.2,
     "64": 0.2
   },
-  "notes": "Edit these expectations to tighten recall/precision for regression."
+  "notes": "Pages 59 and 62 describe managing project deliverables and uploading files. Neither page has a clear document type among the supported categories."
 }
