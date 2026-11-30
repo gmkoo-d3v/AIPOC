@@ -110,3 +110,6 @@ uv pip install --python .venv/bin/python -r requirements.txt
 기본 주소는 `http://localhost:8501`입니다. 규칙 기반 분석만 시연할 때는 API 키를 해제하고 실행합니다. 앱은 설정된 키를 감지하면 모델 호출을 시도할 수 있습니다. [생성·평가 모델과 기본 임베딩 제공자 설정](documind/llm/config.py)
 
 전체 테스트는 같은 가상환경에서 `.venv/bin/python -m pytest -q`로 실행합니다.
+
+## 포트폴리오로 돌아가기
+[← 포트폴리오](https://github.com/gmkoo-d3v/portfolio)
