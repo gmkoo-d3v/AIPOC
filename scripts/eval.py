@@ -24,8 +24,8 @@ from documind.quality.pipeline import _apply_issue_policies, _dedup_issues, _sco
 from documind.text.normalize import normalize_pages
 
 
-FIXTURES_DIR = ROOT / "tests" / "fixtures"
-GOLDEN_DIR = ROOT / "tests" / "golden"
+FIXTURES_DIR = ROOT / "documind" / "tests" / "fixtures"
+GOLDEN_DIR = ROOT / "documind" / "tests" / "golden"
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -191,10 +191,16 @@ def main() -> int:
 
     rows: list[dict[str, Any]] = []
     failed = 0
-    for fixture_path in sorted(fixtures_dir.glob("*.json")):
+    fixtures = sorted(fixtures_dir.glob("*.json"))
+    if not fixtures:
+        print(f"No evaluation cases found in {fixtures_dir}", file=sys.stderr)
+        return 2
+    for fixture_path in fixtures:
         case_name = fixture_path.stem
         golden_path = golden_dir / f"{case_name}.json"
-        if not golden_path.exists():
+        if not golden_path.is_file():
+            print(f"Missing expected results for {case_name}", file=sys.stderr)
+            failed += 1
             continue
         fixture = load_json(fixture_path)
         expected = load_json(golden_path)

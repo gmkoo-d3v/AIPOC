@@ -7,7 +7,7 @@ import hashlib
 import html
 import math
 import os
-import tempfile
+from io import BytesIO
 import time
 import urllib.error
 import urllib.request
@@ -34,11 +34,13 @@ patch_pydantic_v1_for_chromadb()
 
 
 
+from documind.anti.rag.chain import review_passed
 from documind.ai.candidates import CandidateLimiter, extract_ai_candidate
 from documind.ai.client import OpenAIClient
 from documind.ai.redact import redact_text, truncate_text
 from documind.ingest.pdf_loader import PARTIAL_SCAN_THRESHOLD
 from documind.ingest.loader import load_document
+from documind.ingest.text_loader import decode_text
 from documind.llm.config import (
     get_analysis_config,
     get_available_providers,
@@ -67,6 +69,7 @@ from documind.quality.detectors import (
 )
 from documind.quality.pipeline import run_pipeline
 from documind.rag.chunking import chunk_pages
+from documind.rag.index import valid_vectors
 from documind.rag.qa import build_context, filter_citations
 from documind.schema import DocumentMeta, Report, Issue, IssueI18n, IssueText, Location
 from documind.target_optimizer import TargetOptimizer
@@ -1525,15 +1528,6 @@ def _is_text_file(filename: str | None) -> bool:
     return _file_ext(filename) in TEXT_FILE_TYPES
 
 
-def _decode_text_bytes(file_bytes: bytes) -> str:
-    for encoding in ("utf-8", "utf-8-sig", "cp949"):
-        try:
-            return file_bytes.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return file_bytes.decode("utf-8", errors="replace")
-
-
 def _split_text_pages(text: str) -> list[str]:
     if "\f" in text:
         parts = [part.strip() for part in text.split("\f")]
@@ -1573,7 +1567,7 @@ def _run_quality_text(
     file_bytes: bytes, file_name: str, language: str
 ) -> tuple[Report | None, list[dict], list[dict], str | None]:
     language = "en" if language == "en" else "ko"
-    text = _decode_text_bytes(file_bytes)
+    text = decode_text(file_bytes)
     if not text.strip():
         return None, [], [], "empty_text"
     page_texts = _split_text_pages(text)
@@ -1652,7 +1646,7 @@ def _run_quality_text(
 
 def _extract_text_for_optim(file_bytes: bytes, file_name: str) -> str:
     if _is_text_file(file_name):
-        text = _decode_text_bytes(file_bytes)
+        text = decode_text(file_bytes)
         page_texts = _split_text_pages(text)
         pages = [
             {"page_number": idx + 1, "text": page_text}
@@ -1662,7 +1656,7 @@ def _extract_text_for_optim(file_bytes: bytes, file_name: str) -> str:
         return "\n\n".join(
             page["text"] for page in normalized["pages"] if page["text"].strip()
         )
-    loaded = load_pdf(file_bytes, file_name)
+    loaded = load_document(file_bytes, file_name)
     normalized = normalize_pages(loaded["pages"])
     return "\n\n".join(
         page["text"] for page in normalized["pages"] if page["text"].strip()
@@ -1902,17 +1896,20 @@ def _delete_rag_entries(collection, where_filter: dict) -> int:
     return len(ids)
 
 
-def _get_chroma_collection():
+def _get_chroma_collection(embedding_provider: str = "OpenAI"):
+    # A Chroma collection fixes its dimension on the first insert. Leave
+    # the former shared collection intact and rebuild on first use.
+    collection_name = f"{RAG_COLLECTION_NAME}_{embedding_provider.lower()}"
     import chromadb
 
     persist_dir = str(Path(__file__).resolve().parents[3] / "chroma_raw")
     client = chromadb.PersistentClient(path=persist_dir)
     try:
         return client.get_or_create_collection(
-            name=RAG_COLLECTION_NAME, metadata={"hnsw:space": "cosine"}
+            name=collection_name, metadata={"hnsw:space": "cosine"}
         )
     except TypeError:
-        return client.get_or_create_collection(name=RAG_COLLECTION_NAME)
+        return client.get_or_create_collection(name=collection_name)
 
 
 def _chroma_owner_exists(collection, owner_key: str) -> bool:
@@ -1937,7 +1934,7 @@ def _build_chroma_index(
     user_id: str | None,
     force_reindex: bool = False,
 ) -> object | None:
-    collection = _get_chroma_collection()
+    collection = _get_chroma_collection(embedding_provider)
     if not force_reindex and _chroma_owner_exists(collection, owner_key):
         return collection
     chunks = chunk_pages(pages, chunk_size=RAG_CHUNK_SIZE, overlap=RAG_CHUNK_OVERLAP)
@@ -1948,18 +1945,15 @@ def _build_chroma_index(
     for start in range(0, len(texts), RAG_EMBED_BATCH_SIZE):
         batch = texts[start : start + RAG_EMBED_BATCH_SIZE]
         batch_embeddings = client.embed_texts(batch)
-        if not batch_embeddings:
+        if not valid_vectors(batch_embeddings, len(batch), len(embeddings[0]) if embeddings else None):
             return None
         embeddings.extend(batch_embeddings)
     if len(embeddings) != len(chunks):
         return None
     documents: list[str] = []
-    valid_embeddings: list[list[float]] = []
     metadatas: list[dict] = []
     ids: list[str] = []
-    for chunk, embedding in zip(chunks, embeddings):
-        if not embedding:
-            continue
+    for chunk in chunks:
         page_number = int(chunk.get("page", chunk.get("page_number", 0)))
         documents.append(redact_text(chunk.get("text", "")))
         metadatas.append(
@@ -1979,25 +1973,31 @@ def _build_chroma_index(
             }
         )
         ids.append(f"{owner_key}:{chunk.get('chunk_id', len(ids))}")
-        valid_embeddings.append(embedding)
     if not documents:
         return None
     try:
+        old_ids = set()
+        if force_reindex:
+            old_ids = set(collection.get(where={"owner_key": owner_key}, include=[])["ids"])
         if hasattr(collection, "upsert"):
             collection.upsert(
                 documents=documents,
-                embeddings=valid_embeddings,
+                embeddings=embeddings,
                 metadatas=metadatas,
                 ids=ids,
             )
         else:
             collection.add(
                 documents=documents,
-                embeddings=valid_embeddings,
+                embeddings=embeddings,
                 metadatas=metadatas,
                 ids=ids,
             )
-    except Exception:
+        stale_ids = old_ids.difference(ids)
+        if stale_ids:
+            collection.delete(ids=sorted(stale_ids))
+    except Exception as exc:
+        logger.warning("Document indexing failed (%s)", type(exc).__name__)
         return None
     return collection
 
@@ -2090,7 +2090,7 @@ def _search_chroma(
     min_score: float | None = None,
     page_limit: int | None = None,
 ) -> list[dict]:
-    if not query_embeddings:
+    if not query_embeddings or not valid_vectors(query_embeddings, len(query_embeddings)):
         return []
     per_query = min(max(top_k * 4, 8), 24)
     try:
@@ -2130,7 +2130,7 @@ def _search_chroma(
                     "doc": doc,
                     "meta": meta or {},
                     "score": score,
-                    "hits": 1,
+                    "hits": existing["hits"] + 1 if existing else 1,
                 }
             else:
                 existing["hits"] = existing.get("hits", 1) + 1
@@ -3935,6 +3935,21 @@ def _advance_optim_session(decision: str | None = None):
     return state, done
 
 
+def _complete_optim(optimizer, session: dict, state, filename: str) -> None:
+    result = optimizer.finalize_interactive(session, state)
+    st.session_state["optim_result"] = result
+    st.session_state["optim_filename"] = filename
+    for key in ("optim_error", "optim_state", "optim_session", "optim_engine"):
+        st.session_state[key] = None
+    if st.session_state.get("file_hash"):
+        db_manager.save_history_with_user(
+            f"[OPTIM] {filename}", st.session_state["file_hash"],
+            {"mode": "optim", "result": result}, st.session_state["username"],
+        )
+    _archive_optim_result(result)
+    _append_optim_to_anti_docs(result, filename)
+
+
 def _archive_optim_result(result: dict | None) -> None:
     if not result:
         return
@@ -3970,12 +3985,19 @@ def _append_optim_to_anti_docs(result: dict | None, filename: str | None) -> Non
         metadata={
             "source": f"Optimized: {filename}",
             "score": score,
-            "level": st.session_state.get("optim_level"),
+            "level": result.get("target_level") or "public",
+            "page": 1,
         },
     )
     if "anti_docs" not in st.session_state or st.session_state["anti_docs"] is None:
         st.session_state["anti_docs"] = []
     st.session_state["anti_docs"].append(new_doc)
+    from documind.anti.ingest.splitter import split_docs
+    st.session_state["anti_chunks"] = split_docs(
+        st.session_state["anti_docs"], st.session_state.get("anti_chunk_size", 500),
+        st.session_state.get("anti_chunk_overlap", 100),
+    )
+    st.session_state["anti_retriever"] = None
     st.session_state["rag_index_cache"] = {}
     st.session_state["anti_indexed"] = True
 
@@ -4118,7 +4140,14 @@ def _estimate_analysis_seconds(
     return low, high
 
 
-def _reset_analysis_state(keep_upload: bool = False) -> None:
+def _reset_analysis_state() -> None:
+    st.session_state["report_source"] = None
+    for key in (
+        "anti_result", "anti_prev_result", "anti_quality_passed", "anti_last_review",
+        "anti_result_title", "anti_last_action", "anti_last_raw", "anti_last_params",
+        "anti_prev_params", "anti_retry_request", "antithesis_review", "optim_filename",
+    ):
+        st.session_state.pop(key, None)
     st.session_state["file_info"] = None
     st.session_state["file_hash"] = None
     st.session_state["report"] = None
@@ -4199,9 +4228,41 @@ def _build_share_summary(report: Report, ai_final: dict | None, language: str) -
     return "\n".join(body_lines).strip()
 
 
+def _history_payload(detail: dict) -> dict:
+    # Rewrites were stored both directly and inside a {mode, result} envelope.
+    if detail.get("mode") == "optim" and isinstance(detail.get("result"), dict):
+        return detail["result"]
+    return detail
+
+
+def _restore_history(item: dict, result: dict) -> None:
+    report = Report(**result) if "document_meta" in result else None
+    _reset_analysis_state()
+    st.session_state["upload_file_key"] += 1
+    st.session_state["file_hash"] = item.get("file_hash")
+    st.session_state["report_source"] = "history"
+    if report is not None:
+        st.session_state["report"] = report
+        st.session_state["ai_diag_result"] = result.get("ai_diagnosis")
+        st.session_state["ai_diag_status"] = result.get("ai_diagnosis_status")
+        st.session_state["ai_diag_errors"] = result.get("ai_diagnosis_errors") or st.session_state["ai_diag_errors"]
+        st.session_state["mode_menu"] = "quality"
+    else:
+        st.session_state["optim_result"] = result
+        st.session_state["optim_filename"] = item["filename"].removeprefix("[OPTIM] ")
+        if result.get("target_level") in {"public", "student", "worker", "expert"}:
+            st.session_state["optim_level"] = result["target_level"]
+        st.session_state["mode_menu"] = "optim"
+
+
 def _extract_history_snapshot(detail: dict) -> dict:
     if not isinstance(detail, dict):
         return {}
+    detail = _history_payload(detail)
+    if "rewritten_text" in detail:
+        return {"score": (detail.get("analysis") or {}).get("score"), "issues": None, "actionable": None}
+    if detail.get("mode") == "anti":
+        return {"score": None, "issues": None, "actionable": None}
     issues = detail.get("issues") or []
     score = detail.get("overall_score")
     raw_score = detail.get("raw_score")
@@ -5798,20 +5859,21 @@ def _get_anti_retriever():
     if st.session_state.get("anti_llm") and st.session_state.get("anti_retriever"):
         return st.session_state["anti_llm"], st.session_state["anti_retriever"]
     from documind.anti.rag.claude import get_claude
-    from documind.anti.vectorstore.chroma_raw import get_chroma, save_raw_docs
+    from documind.anti.vectorstore.chroma_raw import document_retriever
 
     chunks = st.session_state.get("anti_chunks") or []
     if not chunks:
         st.session_state["anti_error"] = "no_chunks"
         return None, None
     try:
-        save_raw_docs(chunks)
-        db = get_chroma()
-        retriever = db.as_retriever(search_kwargs={"k": st.session_state.get("anti_top_k", 3)})
+        retriever = document_retriever(
+            chunks, st.session_state.get("anti_top_k", 3), st.session_state.get("username")
+        )
     except Exception as exc:
         st.session_state["anti_error"] = f"vectorstore_failed:{exc.__class__.__name__}"
         return None, None
 
+    st.session_state["anti_error"] = None
     llm = get_claude()
     st.session_state["anti_llm"] = llm
     st.session_state["anti_retriever"] = retriever
@@ -5884,6 +5946,7 @@ with st.sidebar:
     menu = st.radio(
         "Menu",
         options=["quality", "optim", "anti", "sqlite", "chroma"],
+        key="mode_menu",
         format_func=lambda x: t.get(f"menu_{x}", x),
         label_visibility="collapsed"
     )
@@ -5944,7 +6007,7 @@ def render_sqlite_explorer():
                     # Check if it's an optimization result with rewritten_text
                     # The data structure is: {"mode": "optim", "result": {"rewritten_text": ...}}
                     # Or direct {"rewritten_text": ...} for older entries
-                    result_data = detail.get("result") or detail
+                    result_data = _history_payload(detail)
                     rewritten_text = result_data.get("rewritten_text")
                     if rewritten_text:
                         from documind.utils.export import create_txt_bytes, create_pdf_bytes
@@ -6006,11 +6069,11 @@ def render_chroma_explorer():
             client = chromadb.PersistentClient(path=persist_dir_raw)
             collection_names = []
             try:
-                collection_names = [col.name for col in client.list_collections()]
+                collection_names = [getattr(col, "name", str(col)) for col in client.list_collections()]
             except Exception:
                 collection_names = []
             if not collection_names:
-                collection_names = ["langchain", RAG_COLLECTION_NAME]
+                collection_names = [f"{RAG_COLLECTION_NAME}_{provider.lower()}" for provider in get_available_embedding_providers()]
             collection_name = st.selectbox(
                 "Collection",
                 options=collection_names,
@@ -6174,7 +6237,7 @@ with st.container():
     mode_key = menu
 
     if st.session_state.get("reset_requested"):
-        _reset_analysis_state(keep_upload=False)
+        _reset_analysis_state()
         st.session_state["upload_file_key"] += 1
         st.session_state["reset_requested"] = False
 
@@ -6206,12 +6269,21 @@ with st.container():
     )
 
     file_size = getattr(uploaded_file, "size", None) if uploaded_file else None
-    file_info_local = (
-        (uploaded_file.name, file_size) if uploaded_file is not None else None
-    )
     file_too_large = bool(file_size and file_size > MAX_UPLOAD_BYTES)
     if file_too_large:
         st.warning(t["upload_too_large"].format(limit=MAX_UPLOAD_MB))
+
+    # A replacement can have the same name and size. Reset before the summary,
+    # controls or callbacks can use results belonging to the previous bytes.
+    if uploaded_file is not None:
+        digest = None if file_too_large else hashlib.sha256(uploaded_file.getvalue()).hexdigest()
+        file_info = (uploaded_file.name, file_size, digest)
+        if file_info != st.session_state["file_info"]:
+            _reset_analysis_state()
+            st.session_state["file_info"] = file_info
+            st.session_state["file_hash"] = digest[:12] if digest else None
+    elif st.session_state.get("file_info") is not None:
+        _reset_analysis_state()
 
     file_ready = uploaded_file is not None
     report_ready = st.session_state.get("report") is not None
@@ -6439,22 +6511,7 @@ with st.container():
 
     ai_progress_placeholder = st.empty()
 
-    has_context = uploaded_file is not None or st.session_state.get("report") is not None
-    if not has_context:
-        _reset_analysis_state()
-    else:
-        if uploaded_file is not None:
-            file_size = getattr(uploaded_file, "size", None)
-            file_info = (uploaded_file.name, file_size)
-            if file_info != st.session_state["file_info"]:
-                _reset_analysis_state(keep_upload=True)
-                st.session_state["file_info"] = file_info
-        elif (
-            st.session_state.get("report") is None
-            and st.session_state.get("report_source") != "history"
-        ):
-            _reset_analysis_state()
-
+    if uploaded_file is not None or st.session_state.get("report") is not None:
         if run_clicked:
             report = st.session_state.get("report") if skip_pipeline else None
             page_char_counts = (
@@ -7319,48 +7376,43 @@ with st.container():
                 elif mode_key == "anti":
                     from documind.anti.ingest.pdf_loader import load_pdf_with_ocr
                     from documind.anti.ingest.splitter import split_docs
-                    from documind.ingest.loader import load_document
                     from langchain_core.documents import Document
-                    import pytesseract
 
-                    tesseract_ok = True
-                    try:
-                        pytesseract.get_tesseract_version()
-                    except Exception:
-                        tesseract_ok = False
-
-                    lower_name = uploaded_file.name.lower()
-                    if not tesseract_ok and lower_name.endswith(".pdf"):
-                        st.session_state["anti_error"] = "tesseract_missing"
-                        st.session_state["anti_indexed"] = False
-                        st.session_state["anti_docs"] = None
-                        st.session_state["anti_chunks"] = None
+                    for key in ("anti_llm", "anti_retriever", "anti_docs", "anti_chunks", "anti_error"):
+                        st.session_state[key] = None
+                    st.session_state["anti_indexed"] = False
+                    if uploaded_file.name.lower().endswith(".pdf"):
+                        from pytesseract import TesseractNotFoundError
+                        try:
+                            docs = load_pdf_with_ocr(BytesIO(file_bytes))
+                        except TesseractNotFoundError:
+                            st.session_state["anti_error"] = "tesseract_missing"
+                            docs = []
                     else:
-                        docs = []
-                        if lower_name.endswith(".pdf"):
-                            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-                                tmp.write(file_bytes)
-                                tmp_path = tmp.name
-                            docs = load_pdf_with_ocr(tmp_path)
-                        else:
-                            # TXT/MD/DOCX -> Unified Loader -> Document
-                            loaded = load_document(file_bytes, uploaded_file.name)
-                            for p in loaded["pages"]:
-                                if p["text"].strip():
-                                    docs.append(Document(
-                                        page_content=p["text"],
-                                        metadata={"page": p["page_number"], "source": uploaded_file.name}
-                                    ))
-                            
-                        chunks = split_docs(
-                            docs,
-                            chunk_size=st.session_state.get("anti_chunk_size", 500),
-                            chunk_overlap=st.session_state.get("anti_chunk_overlap", 100),
-                        )
+                        loaded = load_document(file_bytes, uploaded_file.name)
+                        docs = [
+                            Document(page_content=page["text"], metadata={
+                                "page": page["page_number"], "source": uploaded_file.name,
+                            })
+                            for page in loaded["pages"] if page["text"].strip()
+                        ]
+                    chunks = split_docs(
+                        docs,
+                        chunk_size=st.session_state.get("anti_chunk_size", 500),
+                        chunk_overlap=st.session_state.get("anti_chunk_overlap", 100),
+                    )
+                    if not chunks:
+                        st.session_state["anti_error"] = st.session_state["anti_error"] or "no_chunks"
+                    else:
                         st.session_state["anti_docs"] = docs
                         st.session_state["anti_chunks"] = chunks
                         st.session_state["anti_indexed"] = True
-                        st.session_state["anti_error"] = None
+                        db_manager.save_history_with_user(
+                            f"[ANTI] {uploaded_file.name}",
+                            st.session_state["file_hash"],
+                            {"mode": "anti", "chunk_count": len(chunks), "status": "indexed"},
+                            st.session_state["username"],
+                        )
                 else:
                     loaded = load_document(file_bytes, uploaded_file.name)
                     normalized = normalize_pages(loaded["pages"])
@@ -7411,14 +7463,7 @@ with st.container():
 
                         state, done = _advance_optim_session()
                         if done:
-                            result = optimizer.finalize_interactive(session, state)
-                            st.session_state["optim_result"] = result
-                            st.session_state["optim_error"] = None
-                            st.session_state["optim_state"] = None
-                            st.session_state["optim_session"] = None
-                            st.session_state["optim_engine"] = None
-                            _archive_optim_result(result)
-                            _append_optim_to_anti_docs(result, uploaded_file.name)
+                            _complete_optim(optimizer, session, state, uploaded_file.name)
                     st.session_state["mode_last_run"] = mode_key
             except Exception:
                 logger.exception("Pipeline failed")
@@ -7427,33 +7472,10 @@ with st.container():
                 else:
                     st.error(t["error"])
                 if mode_key == "anti":
-                    # DB Save for Anti mode (if chunks exist)
-                    chunks = st.session_state.get("anti_chunks")
-                    if chunks and uploaded_file and st.session_state.get("file_hash"):
-                         try:
-                            # Save basic info that anti-analysis was done
-                            anti_report = {
-                                "mode": "anti",
-                                "chunk_count": len(chunks),
-                                "status": "indexed"
-                            }
-                            db_manager.save_history_with_user(
-                                f"[ANTI] {uploaded_file.name}",
-                                st.session_state["file_hash"],
-                                anti_report,
-                                st.session_state["username"]
-                            )
-                         except Exception as e:
-                            logger.error(f"Failed to save anti history: {e}")
-
                     if not st.session_state.get("anti_error"):
                         st.session_state["anti_error"] = "pipeline_failed"
                     st.session_state["anti_indexed"] = False
                 if mode_key == "optim":
-                    # DB Save for Optim mode is handled inside process_optim_mode usually, 
-                    # but if it failed here, we might not save. 
-                    # If success, it should be saved where result is generated.
-                    # See below for success case handling.
                     st.session_state["optim_error"] = "pipeline_failed"
             finally:
                 st.session_state["is_running"] = False
@@ -7495,6 +7517,8 @@ with st.container():
         if anti_error:
             if anti_error == "tesseract_missing":
                 st.error("Tesseract가 설치되어 있지 않습니다. OCR을 사용하려면 Tesseract를 설치해 주세요.")
+            elif anti_error == "no_chunks":
+                st.warning(t["scan_caution"])
             elif anti_error.startswith("vectorstore_failed"):
                 st.error("벡터스토어 초기화에 실패했습니다. 터미널 로그를 확인해 주세요.")
             else:
@@ -7507,7 +7531,7 @@ with st.container():
             for doc in anti_docs:
                 page = doc.metadata.get("page")
                 source = doc.metadata.get("source", "pdf")
-                label = "OCR" if source == "ocr" else "PDF"
+                label = {"ocr": "OCR", "pdf": "PDF"}.get(source, source)
                 with st.expander(f"{label} | Page {page}"):
                     st.text(doc.page_content[:3000])
 
@@ -7544,8 +7568,10 @@ with st.container():
                     "청크 크기", min_value=200, max_value=1500, value=int(st.session_state.get("anti_chunk_size", 500)), step=50
                 )
                 st.caption("문서를 자르는 단위 길이입니다. 작을수록 세밀하지만 문맥이 끊길 수 있어요.")
+                overlap_limit = min(500, chunk_size_value - 25)
                 chunk_overlap_value = st.slider(
-                    "청크 겹침", min_value=0, max_value=500, value=int(st.session_state.get("anti_chunk_overlap", 100)), step=25
+                    "청크 겹침", min_value=0, max_value=overlap_limit,
+                    value=min(overlap_limit, int(st.session_state.get("anti_chunk_overlap", 100))), step=25
                 )
                 st.caption("문맥 유지용 겹침 길이입니다. 너무 크면 중복이 늘어납니다.")
                 if st.button("설정 적용", use_container_width=True):
@@ -7590,6 +7616,7 @@ with st.container():
                 try:
                     llm, retriever = _get_anti_retriever()
                     if not llm or not retriever:
+                        st.error(t["error"])
                         st.stop()
 
                     if selected_action == "antithesis":
@@ -7612,20 +7639,13 @@ with st.container():
                         review = ""
                         final_antithesis = antithesis
                         passed = False
-                        for _ in range(max_rounds):
+                        for round_index in range(max_rounds):
                             with st.spinner("검수 중..." if lang == "ko" else "Reviewing..."):
                                 review = critic_chain.invoke(final_antithesis)
-                            verdict_match = re.search(
-                                r"verdict\\s*:\\s*(PASS|FAIL)", review, re.IGNORECASE
-                            )
-                            verdict = verdict_match.group(1).upper() if verdict_match else "PASS"
-                            score_match = re.search(
-                                r"score\\s*:\\s*(\\d+)", review, re.IGNORECASE
-                            )
-                            score = int(score_match.group(1)) if score_match else score_threshold
-                            citations_ok = bool(re.search(r"\(p\d+\)", final_antithesis))
-                            if (verdict == "PASS" or score >= score_threshold) and citations_ok:
+                            if review_passed(review, score_threshold) and re.search(r"\(p\d+\)", final_antithesis):
                                 passed = True
+                                break
+                            if round_index + 1 == max_rounds:
                                 break
                             with st.spinner("수정 중..." if lang == "ko" else "Refining..."):
                                 final_antithesis = refine_chain.invoke(
@@ -7675,7 +7695,7 @@ with st.container():
                             review = ""
                             final_revision = revised
                             passed = False
-                            for _ in range(max_rounds):
+                            for round_index in range(max_rounds):
                                 with st.spinner("검수 중..." if lang == "ko" else "Reviewing..."):
                                     review = critic_chain.invoke(
                                         {
@@ -7683,16 +7703,10 @@ with st.container():
                                             "revision": final_revision,
                                         }
                                     )
-                                verdict_match = re.search(
-                                    r"verdict\\s*:\\s*(PASS|FAIL)", review, re.IGNORECASE
-                                )
-                                verdict = verdict_match.group(1).upper() if verdict_match else "PASS"
-                                score_match = re.search(
-                                    r"score\\s*:\\s*(\\d+)", review, re.IGNORECASE
-                                )
-                                score = int(score_match.group(1)) if score_match else score_threshold
-                                if verdict == "PASS" or score >= score_threshold:
+                                if review_passed(review, score_threshold):
                                     passed = True
+                                    break
+                                if round_index + 1 == max_rounds:
                                     break
                                 with st.spinner("수정 중..." if lang == "ko" else "Refining..."):
                                     final_revision = refine_chain.invoke(
@@ -7718,6 +7732,9 @@ with st.container():
                                 "chunk_size": st.session_state.get("anti_chunk_size", 500),
                                 "chunk_overlap": st.session_state.get("anti_chunk_overlap", 100),
                             }
+                except Exception as exc:
+                    logger.warning("Critical analysis failed (%s)", type(exc).__name__)
+                    st.error(t["error"])
                 finally:
                     st.session_state["anti_running"] = False
 
@@ -7860,21 +7877,22 @@ with st.container():
                 elif autorun_clicked:
                     decision = "auto_run"
                 
-                state, done = _advance_optim_session(decision)
-                st.session_state["is_running"] = False
-                overlay_placeholder.empty()
+                try:
+                    state, done = _advance_optim_session(decision)
+                except Exception:
+                    logger.exception("Optimization failed while resuming")
+                    for key in ("optim_state", "optim_session", "optim_engine"):
+                        st.session_state[key] = None
+                    st.session_state["optim_error"] = "pipeline_failed"
+                    st.rerun()
+                finally:
+                    st.session_state["is_running"] = False
+                    overlay_placeholder.empty()
                 if done:
                     optimizer = st.session_state.get("optim_engine")
                     session = st.session_state.get("optim_session")
                     if optimizer and session:
-                        result = optimizer.finalize_interactive(session, state)
-                        st.session_state["optim_result"] = result
-                        st.session_state["optim_error"] = None
-                        st.session_state["optim_state"] = None
-                        st.session_state["optim_session"] = None
-                        st.session_state["optim_engine"] = None
-                        _archive_optim_result(result)
-                        _append_optim_to_anti_docs(result, uploaded_file.name)
+                        _complete_optim(optimizer, session, state, uploaded_file.name)
                 st.rerun()
 
             st.subheader(t["optim_result_title"])
@@ -7894,6 +7912,11 @@ with st.container():
             _render_empty_state(t["no_report"])
         else:
             st.subheader(t["optim_result_title"])
+            analysis = optim_result.get("analysis") or {}
+            if analysis.get("status") in {"FAIL", "FALLBACK"}:
+                st.warning(analysis.get("comment") if not analysis.get("score") else
+                           ("목표 점수에 도달하지 못해 최고 점수의 결과를 표시합니다." if lang == "ko"
+                            else "Below the target score. Showing the best draft."))
             st.write(optim_result.get("rewritten_text", ""))
             
             # Download Section
@@ -7903,7 +7926,8 @@ with st.container():
             from documind.utils.export import create_txt_bytes, create_docx_bytes, create_pdf_bytes, create_zip_bytes
             
             out_text = optim_result.get("rewritten_text", "")
-            base_name = f"optimized_{uploaded_file.name.rsplit('.', 1)[0]}"
+            source_name = st.session_state.get("optim_filename") or "document"
+            base_name = f"optimized_{Path(source_name).stem}"
             
             d_col1, d_col2, d_col3, d_col4 = st.columns(4)
             
@@ -7943,38 +7967,6 @@ with st.container():
                     type="primary"
                 )
 
-
-            # Save Optim History to DB
-            if optim_result and uploaded_file and st.session_state.get("file_hash"):
-                 try:
-                    # Avoid duplicated saving by checking session flag or rely on DB constraint (if any)
-                    # For now, simple save.
-                    optim_report = {
-                        "mode": "optim",
-                        "score": optim_result.get("analysis", {}).get("score"),
-                        "result_keys": list(optim_result.keys())
-                    }
-                    # We might want to store the full result if it's not too huge, 
-                    # but 'optimization' result can be large. Let's store truncated or essential parts.
-                    # Or just store the full thing as JSON.
-                    # SQLite TEXT limit is huge, so it's fine.
-                    full_report_to_save = {
-                        "mode": "optim",
-                        "result": optim_result
-                    }
-                    
-                    # We should check if we already saved this run
-                    save_key = f"optim_saved_{st.session_state['file_hash']}_{st.session_state['optim_level']}"
-                    if not st.session_state.get(save_key):
-                        db_manager.save_history_with_user(
-                            f"[OPTIM] {uploaded_file.name}",
-                            st.session_state["file_hash"],
-                            full_report_to_save,
-                            st.session_state["username"]
-                        )
-                        st.session_state[save_key] = True
-                 except Exception as e:
-                    logger.error(f"Failed to save optim history: {e}")
 
             analysis = optim_result.get("analysis")
             score_suffix = ""
@@ -8756,14 +8748,14 @@ with st.container():
                         lang,
                         embedding_provider,
                     )
-                    collection = _get_chroma_collection()
+                    collection = _get_chroma_collection(embedding_provider)
                     try:
                         collection_count = collection.count()
                     except Exception:
                         collection_count = 0
-                    if RAG_TTL_DAYS > 0 and not st.session_state.get("rag_ttl_checked"):
+                    if RAG_TTL_DAYS > 0 and st.session_state.get("rag_ttl_checked") != embedding_provider:
                         removed = _cleanup_rag_ttl(collection, RAG_TTL_DAYS)
-                        st.session_state["rag_ttl_checked"] = True
+                        st.session_state["rag_ttl_checked"] = embedding_provider
                         if removed > 0 and st.session_state.get("role") == "admin":
                             st.toast(f"RAG TTL cleanup: {removed}", icon="🧹")
                     where_filter = _rag_where_filter(
@@ -8839,7 +8831,6 @@ with st.container():
                             st.session_state["rag_manage_running"] = True
                             with st.spinner(t["rag_tools_reindex"]):
                                 start = time.perf_counter()
-                                deleted = _delete_rag_entries(collection, where_filter)
                                 client = OpenAIClient(embedding_provider=embedding_provider)
                                 source_name = (
                                     uploaded_file.name
@@ -8873,7 +8864,7 @@ with st.container():
                                         "rag_manage",
                                         "reindexed",
                                         duration_ms,
-                                        reason=f"deleted={deleted},chunks={owner_count}",
+                                        reason=f"chunks={owner_count}",
                                     )
                                     st.session_state["rag_index_cache"].pop(rag_key, None)
                                     st.toast(
@@ -8988,7 +8979,7 @@ with st.container():
                                 st.session_state["rag_index_cache"][rag_key] = rag_state
                         if rag_state is not None:
                             client = OpenAIClient(embedding_provider=embedding_provider)
-                            rag_collection = _get_chroma_collection()
+                            rag_collection = _get_chroma_collection(embedding_provider)
                             top_k = _rag_top_k(
                                 normalized_pages, report.document_meta.scan_level
                             )
@@ -9244,36 +9235,16 @@ with st.container():
                         if left_detail and right_detail:
                             left_snap = _extract_history_snapshot(left_detail)
                             right_snap = _extract_history_snapshot(right_detail)
-                            diff_rows = [
-                                {
-                                    "metric": "score",
-                                    "A": left_snap.get("score"),
-                                    "B": right_snap.get("score"),
-                                    "diff": (
-                                        (left_snap.get("score") or 0)
-                                        - (right_snap.get("score") or 0)
-                                    ),
-                                },
-                                {
-                                    "metric": "issues",
-                                    "A": left_snap.get("issues"),
-                                    "B": right_snap.get("issues"),
-                                    "diff": (
-                                        (left_snap.get("issues") or 0)
-                                        - (right_snap.get("issues") or 0)
-                                    ),
-                                },
-                                {
-                                    "metric": "actionable",
-                                    "A": left_snap.get("actionable"),
-                                    "B": right_snap.get("actionable"),
-                                    "diff": (
-                                        (left_snap.get("actionable") or 0)
-                                        - (right_snap.get("actionable") or 0)
-                                    ),
-                                },
-                            ]
-                            st.markdown(f"**{t['history_compare_result']}**")
+                            diff_rows = []
+                            for metric in ("score", "issues", "actionable"):
+                                left_value = left_snap.get(metric)
+                                right_value = right_snap.get(metric)
+                                delta = None
+                                if left_value is not None and right_value is not None:
+                                    delta = left_value - right_value
+                                diff_rows.append({
+                                    "metric": metric, "A": left_value, "B": right_value, "diff": delta,
+                                })
                             st.dataframe(diff_rows, hide_index=True)
                 st.markdown("---")
                 for item in history_items:
@@ -9282,6 +9253,7 @@ with st.container():
                         detail = db_manager.get_history_detail(item["id"])
                         
                         if detail:
+                            detail = _history_payload(detail)
                             # 1. Download Buttons (if Optim result)
                             rewritten_text = detail.get("rewritten_text")
                             if rewritten_text:
@@ -9307,29 +9279,15 @@ with st.container():
                                         key=f"hist_dl_pdf_{valid_id}"
                                     )
                             
-                            # 2. Load Report Button (Existing Logic)
-                            if st.button("Load Report Context", key=f"load_hist_{item['id']}"):
-                                # We need to handle both Report objects and Optim results
-                                # Optim results are dicts, Quality reports are Report objects.
-                                # Current logic assumed Quality Report only.
-                                # Let's try to restore 'report' if it exists
-                                if "document_meta" in detail: # Likely a Report object dict
-                                    if item.get("file_hash"):
-                                        st.session_state["file_hash"] = item.get("file_hash")
-                                    st.session_state["ai_diag_result"] = detail.get("ai_diagnosis")
-                                    st.session_state["ai_diag_status"] = detail.get("ai_diagnosis_status")
-                                    st.session_state["ai_diag_errors"] = (
-                                        detail.get("ai_diagnosis_errors")
-                                        or {"gpt": None, "gemini": None, "final": None}
-                                    )
-                                    st.session_state["report"] = Report(**detail)
-                                    st.session_state["report_source"] = "history"
-                                    st.success("Analysis Report Loaded!")
-                                elif "rewritten_text" in detail: # Optim result
-                                    # Restore optim state
-                                    st.session_state["optim_result"] = detail
-                                    st.success("Optimization Result Loaded via 'Analyze' Tab!")
-                                st.rerun()
+                            if "document_meta" in detail or "rewritten_text" in detail:
+                                st.button(
+                                    "결과 불러오기" if lang == "ko" else "Load result",
+                                    key=f"load_hist_{item['id']}",
+                                    on_click=_restore_history,
+                                    args=(item, detail),
+                                )
+                            elif detail.get("mode") == "anti":
+                                st.caption(f"{detail.get('chunk_count', 0)} chunks")
                         else:
                             st.warning("Failed to load details.")
         except Exception as e:

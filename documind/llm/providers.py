@@ -5,6 +5,7 @@ Handles CLI and API calls to various LLM providers.
 """
 
 import shutil
+import tempfile
 import os
 import subprocess
 import requests
@@ -63,7 +64,7 @@ def _call_claude_api(prompt: str) -> str:
         "messages": [{"role": "user", "content": prompt}]
     }
     
-    resp = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=data)
+    resp = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=data, timeout=120)
     if resp.status_code == 200:
         return resp.json()["content"][0]["text"]
     return f"Claude API Error {resp.status_code}: {resp.text}"
@@ -81,7 +82,7 @@ def _call_gemini_api(prompt: str) -> str:
     headers = {"Content-Type": "application/json"}
     data = {"contents": [{"parts": [{"text": prompt}]}]}
     
-    resp = requests.post(url, headers=headers, json=data)
+    resp = requests.post(url, headers=headers, json=data, timeout=120)
     if resp.status_code == 200:
         return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
     return f"Gemini API Error {resp.status_code}: {resp.text}"
@@ -104,7 +105,7 @@ def _call_openai_api(prompt: str) -> str:
         "messages": [{"role": "user", "content": prompt}]
     }
     
-    resp = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=data)
+    resp = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=data, timeout=120)
     if resp.status_code == 200:
         return resp.json()["choices"][0]["message"]["content"]
     return f"OpenAI API Error {resp.status_code}: {resp.text}"
@@ -133,6 +134,14 @@ def _call_api_provider(provider: str, prompt: str) -> str:
 # Main LLM Call Function
 # ═══════════════════════════════════════════════════════════════════
 
+def generation_failed(text: str | None) -> bool:
+    """Recognize the error strings returned by the provider adapters."""
+    return not isinstance(text, str) or not text.strip() or text.lstrip().startswith((
+        "Error:", "Error (", "API Exception:", "Exception calling LLM:",
+        "Claude API Error ", "Gemini API Error ", "OpenAI API Error ",
+    ))
+
+
 def call_llm(provider: str, prompt: str) -> str:
     """
     Call LLM via CLI or API based on provider string.
@@ -160,21 +169,19 @@ def call_llm(provider: str, prompt: str) -> str:
             
         elif "Codex" in provider or "codexcli" in provider:
             model = LLM_CONFIG.get("codex", "")
-            outfile = "codex_out.txt"
-            if os.path.exists(outfile): 
-                os.remove(outfile)
-            
-            cmd_args = [CODEX_PATH, "--full-auto"]
-            if model:
-                cmd_args.extend(["--model", model])
-            cmd_args.extend(["exec", "-", "--output-last-message", outfile, "--skip-git-repo-check"])
-            
-            result = subprocess.run(cmd_args, input=prompt, capture_output=True, text=True, timeout=120)
-            
-            if result.returncode == 0 and os.path.exists(outfile):
-                with open(outfile, "r", encoding="utf-8") as f:
-                    return f.read()
-            
+            with tempfile.TemporaryDirectory(prefix="documind-") as tmp:
+                outfile = os.path.join(tmp, "answer.txt")
+                cmd_args = [CODEX_PATH, "--full-auto"]
+                if model:
+                    cmd_args.extend(["--model", model])
+                cmd_args.extend(["exec", "-", "--output-last-message", outfile, "--skip-git-repo-check"])
+                result = subprocess.run(cmd_args, input=prompt, capture_output=True, text=True, timeout=120)
+                if result.returncode == 0:
+                    if not os.path.isfile(outfile):
+                        return "Error: No final message from Codex"
+                    with open(outfile, encoding="utf-8") as f:
+                        return f.read()
+
         elif "Gemini CLI" in provider or "geminicli" in provider:
             models = LLM_CONFIG.get("gemini", [])
             if isinstance(models, str): 

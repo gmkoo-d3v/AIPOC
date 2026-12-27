@@ -1,10 +1,11 @@
 import os
 import streamlit as st
-import tempfile
+from io import BytesIO
+from pytesseract import TesseractNotFoundError
 
 from documind.anti.ingest.pdf_loader import load_pdf_with_ocr
 from documind.anti.ingest.splitter import split_docs
-from documind.anti.vectorstore.chroma_raw import save_raw_docs, get_chroma
+from documind.anti.vectorstore.chroma_raw import document_retriever
 from documind.anti.rag.claude import get_claude
 from documind.anti.rag.chain import get_rag_chain
 from documind.anti.rag.document_classifier import get_document_type_chain
@@ -18,13 +19,16 @@ uploaded_file = st.file_uploader("PDF 업로드", type=["pdf"])
 
 if uploaded_file:
     with st.spinner("📄 PDF 처리 중..."):
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            tmp.write(uploaded_file.read())
-            tmp_path = tmp.name
-
-        docs = load_pdf_with_ocr(tmp_path)
+        try:
+            docs = load_pdf_with_ocr(BytesIO(uploaded_file.getvalue()))
+        except TesseractNotFoundError:
+            st.error("스캔한 PDF를 읽으려면 Tesseract가 필요합니다.")
+            st.stop()
         chunks = split_docs(docs)
-        save_raw_docs(chunks)
+        if not chunks:
+            st.warning("문서에서 읽을 수 있는 텍스트가 없습니다.")
+            st.stop()
+        retriever = document_retriever(chunks, 3, st.session_state.get("username"))
 
     st.success("✅ 문서 인덱싱 완료!")
 
@@ -42,8 +46,6 @@ if uploaded_file:
 
     # RAG 준비
     llm = get_claude()
-    db = get_chroma()
-    retriever = db.as_retriever(search_kwargs={"k": 3})
     rag_chain = get_rag_chain(llm, retriever)
 
 

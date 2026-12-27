@@ -1,16 +1,23 @@
 """Offline integration tests for the optimizer and document RAG stores."""
 
 import time
-from unittest.mock import Mock
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import chromadb
 import pytest
 
 from documind.ai import embeddings
 from documind.ai.client import OpenAIClient
-from documind.app.views import analy_app as app
 from documind.utils import db
 from documind.utils import best_practice_manager as practices
+
+
+# In bare mode st.form mutates Streamlit's shared root container. The helper
+# tests need no form, and AppTest should create its own widgets on each run.
+with patch("streamlit.form", return_value=nullcontext()):
+    from documind.app.views import analy_app as app
 
 
 @pytest.fixture
@@ -146,7 +153,8 @@ def test_document_qa_and_index_management_use_the_same_scope(rag_collection, qa_
     assert app._rag_stats_for_filter(rag_collection, scope) == (len(expected), len(expected))
     assert app._delete_rag_entries(rag_collection, scope) == len(expected)
     remaining = {meta["page"] for meta in rag_collection.get()["metadatas"]}
-    assert remaining == {1, 2, 3, 4, 5} - expected
+    assert remaining == {1, 2, 3, 4} - expected
+    assert [meta["page"] for meta in app._get_chroma_collection("Ollama").get()["metadatas"]] == [5]
 
 
 def test_document_qa_ranks_cosine_matches_across_distance_one(rag_collection, qa_client):
@@ -206,3 +214,33 @@ def test_ttl_removes_only_expired_chunks(chroma):
     assert app._cleanup_rag_ttl(collection, days=1) == 1
     assert collection.get()["ids"] == ["fresh"]
     assert app._cleanup_rag_ttl(collection, days=1) == 0
+
+
+def test_provider_dimension_change_on_same_document(rag_collection, qa_client):
+    pages = [{"page_number": 1, "text": "Study guide for students interested in history and geography."}]
+    index_pages(qa_client, pages)
+    qa_client.embed_texts.side_effect = lambda texts: [[0.5, 0.3, 0.1] for _ in texts]
+    index_pages(qa_client, pages, provider="Ollama")
+    assert rag_collection.count() == 1
+    assert app._get_chroma_collection("Ollama").count() == 1
+
+
+def test_partial_index_is_retried_and_stale_chunks_removed(rag_collection, qa_client):
+    pages = [{"page_number": i, "text": "School enrollment and scholarship application procedures."} for i in (1, 2)]
+    qa_client.embed_texts.side_effect = None
+    qa_client.embed_texts.return_value = [[1.0, 0.0], []]
+    args = (qa_client, pages, "key", "guide.txt", "digest", "ko", "OpenAI", "demo")
+    assert app._build_chroma_index(*args) is None
+    assert rag_collection.count() == 0
+    qa_client.embed_texts.return_value = [[1.0, 0.0]] * 2
+    assert app._build_chroma_index(*args).count() == 2
+    qa_client.embed_texts.return_value = []
+    assert app._build_chroma_index(*args, force_reindex=True) is None
+    assert rag_collection.count() == 2
+    qa_client.embed_texts.return_value = [[1.0, 0.0]]
+    assert app._build_chroma_index(qa_client, pages[:1], *args[2:], force_reindex=True).count() == 1
+
+
+def test_optim_extracts_pdf_without_missing_import():
+    sample = next((Path(__file__).resolve().parents[2] / "sample_pdfs").glob("1_*.pdf"))
+    assert app._extract_text_for_optim(sample.read_bytes(), sample.name)

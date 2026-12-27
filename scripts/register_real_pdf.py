@@ -9,8 +9,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURES_REAL = ROOT / "tests" / "fixtures_real"
-GOLDEN_REAL = ROOT / "tests" / "golden_real"
+FIXTURES_REAL = ROOT / "documind" / "tests" / "fixtures_real"
+GOLDEN_REAL = ROOT / "documind" / "tests" / "golden_real"
 
 
 def _run(cmd: list[str]) -> list[str]:

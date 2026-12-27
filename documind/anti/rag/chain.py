@@ -1,5 +1,20 @@
+import re
+
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
+
+
+def review_passed(review: str, threshold: int) -> bool:
+    """Both required fields must be present and agree before a draft passes."""
+    text = review.replace("*", "") if review else ""
+    verdict = re.search(r"(?im)^\s*[-•]?\s*verdict\s*[:：]\s*(PASS|FAIL)\b", text)
+    score = re.search(r"(?im)^\s*[-•]?\s*score\s*[:：]\s*(\d{1,3})(?![\d.])", text)
+    return bool(verdict and verdict[1].upper() == "PASS" and score and threshold <= int(score[1]) <= 100)
+
+
+def _review_query(payload: dict) -> str:
+    """Retrievers expect text, while the review and revision prompts use a mapping."""
+    return "\n".join(payload[key] for key in ("antithesis", "revision") if payload.get(key))
 
 
 def get_rag_chain(llm, retriever):
@@ -165,7 +180,7 @@ def get_antithesis_refine_chain(llm, retriever):
 
     chain = (
         {
-            "context": retriever | format_docs,
+            "context": _review_query | retriever | format_docs,
             "antithesis": lambda x: x["antithesis"],
             "review": lambda x: x["review"],
         }
@@ -206,7 +221,7 @@ def get_revision_chain(llm, retriever):
 
     chain = (
         {
-            "context": retriever | format_docs,
+            "context": _review_query | retriever | format_docs,
             "antithesis": lambda x: x["antithesis"],
         }
         | prompt
@@ -253,7 +268,7 @@ def get_revision_critic_chain(llm, retriever):
 
     chain = (
         {
-            "context": retriever | format_docs,
+            "context": _review_query | retriever | format_docs,
             "antithesis": lambda x: x["antithesis"],
             "revision": lambda x: x["revision"],
         }
@@ -300,7 +315,7 @@ def get_revision_refine_chain(llm, retriever):
 
     chain = (
         {
-            "context": retriever | format_docs,
+            "context": _review_query | retriever | format_docs,
             "antithesis": lambda x: x["antithesis"],
             "revision": lambda x: x["revision"],
             "review": lambda x: x["review"],

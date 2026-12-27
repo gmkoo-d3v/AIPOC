@@ -88,3 +88,29 @@ def test_cached_embedder(db_manager):
         res2 = embedder.embed_texts(texts)
         assert res2 == [[0.1, 0.2]]
         mock_provider.embed_texts.assert_not_called()
+
+
+def test_two_models_cache_same_document(db_manager):
+    db_manager.save_embedding("digest", "문서", [0.5], "first")
+    db_manager.save_embedding("digest", "문서", [0.7, 0.2], "second")
+    assert db_manager.get_cached_embedding("digest", "first") == [0.5]
+    assert db_manager.get_cached_embedding("digest", "second") == [0.7, 0.2]
+
+
+def test_old_database_retains_all_rows(tmp_path, monkeypatch):
+    import sqlite3
+    from documind.utils import db
+
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE embeddings (text_hash TEXT PRIMARY KEY, text TEXT, model TEXT, vector BLOB, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)")
+        conn.execute("INSERT INTO embeddings VALUES ('d', 'doc', 'legacy', '[0.2]', '2026-01-14')")
+    monkeypatch.setattr(db, "DB_PATH", path)
+    monkeypatch.setattr(SQLiteManager, "_instance", None)
+    manager = SQLiteManager()
+    manager.save_embedding("d", "doc", [0.3], "second")
+    manager._init_db()
+    assert manager.get_cached_embedding("d", "legacy") == [0.2]
+    assert manager.get_cached_embedding("d", "second") == [0.3]
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT created_at FROM embeddings WHERE model='legacy'").fetchone()[0] == "2026-01-14"

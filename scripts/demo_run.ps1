@@ -34,4 +34,4 @@ if ([string]::IsNullOrEmpty($env:OPENAI_MODEL)) {
     $env:OPENAI_MODEL = "gpt-4o-mini"
 }
 
-streamlit run app/main.py
+streamlit run documind/app/main.py

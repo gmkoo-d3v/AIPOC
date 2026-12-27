@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from ..llm import call_llm, LLM_CONFIG
 from ..utils.json_utils import extract_json
+from ..llm.providers import generation_failed
 
 logger = logging.getLogger(__name__)
 
@@ -76,12 +77,17 @@ def call_critic(provider, target_text, prompt_type, prompt_factory=None, persona
     
     response = call_llm(provider, critic_prompt)
     
-    response_json = extract_json(response)
+    response_json = {} if generation_failed(response) else extract_json(response)
     
-    if response_json:
-        return response_json
-        
-    return {"score": 50, "feedback": f"Parsing Failed. Response: {response[:50]}..."}
+    if isinstance(response_json, dict):
+        score = response_json.get("score")
+        if isinstance(score, str):
+            score = score.strip()
+            if score.isascii() and score.isdigit() and len(score) <= 3:
+                score = int(score)
+        if type(score) in (int, float) and 0 <= score <= 100 and int(score) == score:
+            return {"score": int(score), "feedback": str(response_json.get("feedback") or "")}
+    return {"score": 0, "feedback": "Invalid critic response"}
 
 
 def generate_with_critic_loop(
@@ -122,22 +128,29 @@ def generate_with_critic_loop(
     """
     # Load config
     analysis_config = LLM_CONFIG.get("analysis", {})
-    max_retries = max_retries or analysis_config.get("max_retries", 5)
-    extra_retries = extra_retries or analysis_config.get("extra_retries", 3)
-    min_score_for_extra = min_score_for_extra or analysis_config.get("min_score_for_extra", 75)
-    pass_threshold = pass_threshold or analysis_config.get("pass_threshold", 90)
-    check_threshold = check_threshold or analysis_config.get("check_threshold", 85)
+    if max_retries is None:
+        max_retries = analysis_config.get("max_retries", 5)
+    if extra_retries is None:
+        extra_retries = analysis_config.get("extra_retries", 3)
+    if min_score_for_extra is None:
+        min_score_for_extra = analysis_config.get("min_score_for_extra", 75)
+    if pass_threshold is None:
+        pass_threshold = analysis_config.get("pass_threshold", 90)
+    if check_threshold is None:
+        check_threshold = analysis_config.get("check_threshold", 85)
+    if max_retries < 1 or extra_retries < 0:
+        raise ValueError("max_retries must be positive and extra_retries non-negative")
     archive_threshold = analysis_config.get("archive_threshold", 95)
 
     critic_provider = critic_provider or actor_provider 
     
-    current_prompt = prompt_template.replace("{text}", context_text)
+    initial_prompt = current_prompt = prompt_template.replace("{text}", context_text)
     
     logger.info(f"🚀 [Start] Actor: {actor_provider}, Critic: {critic_provider}")
     if progress_callback:
         progress_callback("start", 0, max_retries, 0, "", f"Actor: {actor_provider}, Critic: {critic_provider}")
     
-    def _build_refine_prompt(score, feedback):
+    def _build_refine_prompt(score, feedback, draft):
         persona_reminder = ""
         if persona_guide:
             persona_reminder = f"\n(Required tone: {persona_guide.get('tone')})"
@@ -152,8 +165,11 @@ def generate_with_critic_loop(
         Rewrite the draft incorporating the feedback above.
         Output only the final revised version.
         
-        [Original Text]
-        {context_text}
+        [Original instructions and source]
+        {initial_prompt}
+
+        [Previous draft]
+        {draft}
         """
 
     history = []
@@ -177,6 +193,16 @@ def generate_with_critic_loop(
             )
         draft = call_llm(actor_provider, current_prompt)
         
+        if generation_failed(draft):
+            # Never ask the critic to grade an adapter error as if it were a document.
+            if not history:
+                return OptimizerState(1, total_retries, 0, "", "Generation failed", "FAIL", False)
+            if bonus_used:
+                state.status = "PASS"
+                state.message = "ROLLBACK_GENERATION_FAILED"
+                return state
+            break
+
         # 2. Evaluate (Critic)
         logger.info(f"  🧐 [{attempt+1}/{total_retries}] Critic Evaluating...")
         if progress_callback:
@@ -233,7 +259,7 @@ def generate_with_critic_loop(
                 current_score=score,
                 current_text=draft,
                 feedback=feedback,
-                status="REFINE_FOR_95",
+                status=f"REFINE_FOR_{archive_threshold}",
                 decision_required=False,
                 best_score=best_score,
                 best_text=best_attempt["draft"],
@@ -241,7 +267,7 @@ def generate_with_critic_loop(
                 message=f"REFINE_FOR_{archive_threshold}",
             )
             yield state
-            current_prompt = _build_refine_prompt(score, feedback)
+            current_prompt = _build_refine_prompt(score, feedback, draft)
             attempt += 1
             continue
 
@@ -298,8 +324,6 @@ def generate_with_critic_loop(
                 status = "WAIT_CONFIRM"
                 decision_required = True
                 message = f"WAIT_CONFIRM ({score})"
-                # If auto_run is enabled, we treat this as a "fail" (continue refining) 
-                # effectively falling through to the retry logic below.
 
         # Warn if score dropping
         if attempt > 0 and score < history[attempt - 1]["score"]:
@@ -338,10 +362,6 @@ def generate_with_critic_loop(
                 return state
             if decision == "auto_run":
                 auto_run_enabled = True
-                decision = "retry"  # Continue as retry
-                
-            if decision != "retry":
-                decision = "retry"
 
         attempt += 1
 
@@ -357,11 +377,6 @@ def generate_with_critic_loop(
                     total_retries,
                 )
             else:
-                if status == "WAIT_CONFIRM" and decision == "retry":
-                    state.status = "PASS"
-                    state.decision_required = False
-                    state.message = "ACCEPTED_NO_RETRIES"
-                    return state
                 break
 
         # 5. Refine Prompt
@@ -376,7 +391,7 @@ def generate_with_critic_loop(
                 f"🔄 Retrying... ({score} < {pass_threshold})",
             )
 
-        current_prompt = _build_refine_prompt(score, feedback)
+        current_prompt = _build_refine_prompt(score, feedback, draft)
 
     # Best-of-N selection: favor latest attempt on ties
     best_attempt = max(reversed(history), key=lambda x: x["score"])
@@ -396,7 +411,7 @@ def generate_with_critic_loop(
         )
 
     final_state = OptimizerState(
-        attempt=total_retries,
+        attempt=min(attempt + 1, total_retries),
         max_retries=total_retries,
         current_score=best_score,
         current_text=best_draft,
@@ -409,14 +424,5 @@ def generate_with_critic_loop(
         message=msg,
     )
 
-    if check_threshold <= best_score < pass_threshold:
-        final_state.status = "WAIT_CONFIRM"
-        final_state.decision_required = True
-        decision = yield final_state
-        if decision == "accept":
-            final_state.status = "PASS"
-            final_state.decision_required = False
-            final_state.message = "ACCEPTED"
-        return final_state
-
+    # Every interactive candidate was already shown. A retry is not consent.
     return final_state

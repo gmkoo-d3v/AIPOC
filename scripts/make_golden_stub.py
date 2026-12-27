@@ -19,7 +19,7 @@ def main() -> int:
     parser.add_argument("fixture", help="Fixture JSON path.")
     parser.add_argument(
         "--output-dir",
-        default=str(ROOT / "tests" / "golden"),
+        default=str(ROOT / "documind" / "tests" / "golden"),
         help="Output directory for golden stub JSON files.",
     )
     args = parser.parse_args()

@@ -8,6 +8,19 @@ from documind.ai.redact import redact_text
 from documind.rag.chunking import chunk_pages
 
 
+def valid_vectors(vectors: list, count: int, dimension: int | None = None) -> bool:
+    """A partial batch must never become a searchable index."""
+    if not vectors or len(vectors) != count or not vectors[0]:
+        return False
+    size = dimension or len(vectors[0])
+    return all(
+        vector and len(vector) == size
+        and all(isinstance(x, (int, float)) and math.isfinite(x) for x in vector)
+        and any(vector)
+        for vector in vectors
+    )
+
+
 def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     if not vec_a or not vec_b or len(vec_a) != len(vec_b):
         return 0.0
@@ -32,7 +45,7 @@ def _mmr_select(
     remaining = candidates[:]
     while remaining and len(selected) < top_k:
         best_idx = None
-        best_score = -1.0
+        best_score = -math.inf
         for idx in remaining:
             relevance = scores[idx]
             diversity = 0.0
@@ -67,6 +80,8 @@ def build_index(
     embed_model: str | None = None,
     user_id: str | None = None,
 ) -> dict | None:
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
     chunks = chunk_pages(pages, chunk_size=chunk_size, overlap=overlap)
     if not chunks:
         return None
@@ -80,7 +95,7 @@ def build_index(
     for start in range(0, len(texts), batch_size):
         batch = texts[start : start + batch_size]
         batch_embeddings = client.embed_texts(batch, model=embed_model)
-        if not batch_embeddings:
+        if not valid_vectors(batch_embeddings, len(batch), len(embeddings[0]) if embeddings else None):
             return None
         embeddings.extend(batch_embeddings)
     if len(embeddings) != len(chunks):
@@ -97,7 +112,9 @@ def search_index(
 ) -> list[dict]:
     chunks = index.get("chunks") or []
     embeddings = index.get("embeddings") or []
-    if not chunks or not embeddings or not query_embedding:
+    if not chunks or not valid_vectors([query_embedding], 1):
+        return []
+    if not valid_vectors(embeddings, len(chunks), len(query_embedding)):
         return []
     
     # Filter valid indices based on user ownership
@@ -136,12 +153,6 @@ def search_index(
     
     pool_size = min(len(scored_subset_indices), max(top_k * 4, 12))
     candidates = scored_subset_indices[:pool_size]
-    
-    # Run MMR on the limited candidate set
-    candidate_embeddings = [valid_embeddings[i] for i in candidates]
-    # We need to pass full list of embeddings to MMR? No, just candidates.
-    # But MMR needs random access to embeddings[s_idx].
-    # Let's simplify: pass filtered embeddings and re-map indices.
     
     selected_subset_indices = _mmr_select(
         valid_embeddings, query_embedding, candidates, scores, top_k, page_ids=page_ids

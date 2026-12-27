@@ -4,6 +4,7 @@ SQLite Database Manager for DocuMind.
 Handles caching, history, and settings persistence.
 """
 
+import os
 import sqlite3
 import json
 import logging
@@ -13,7 +14,7 @@ import threading
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = Path("documind.db")
+DB_PATH = Path(os.getenv("DOCUMIND_DB_PATH", "documind.db"))
 
 class SQLiteManager:
     _instance = None
@@ -52,17 +53,30 @@ class SQLiteManager:
         try:
             cur = conn.cursor()
             
-            # 1. Embeddings Cache Table
+            # A document can have vectors for several models. Migrate the old
+            # text-only primary key atomically, including its original timestamps.
+            cur.execute("BEGIN IMMEDIATE")
+            key_columns = [row["name"] for row in cur.execute("PRAGMA table_info(embeddings)") if row["pk"]]
+            legacy = key_columns == ["text_hash"]
+            if legacy:
+                cur.execute("ALTER TABLE embeddings RENAME TO embeddings_legacy")
             cur.execute("""
             CREATE TABLE IF NOT EXISTS embeddings (
-                text_hash TEXT PRIMARY KEY,
+                text_hash TEXT,
                 text TEXT,
                 model TEXT,
                 vector BLOB,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (text_hash, model)
             )
             """)
-            
+            if legacy:
+                cur.execute("""
+                    INSERT INTO embeddings (text_hash, text, model, vector, created_at)
+                    SELECT text_hash, text, model, vector, created_at FROM embeddings_legacy
+                """)
+                cur.execute("DROP TABLE embeddings_legacy")
+
             # 2. Analysis History Table
             cur.execute("""
             CREATE TABLE IF NOT EXISTS analysis_history (
@@ -102,7 +116,9 @@ class SQLiteManager:
             
             conn.commit()
         except Exception as e:
+            conn.rollback()
             logger.error(f"Failed to initialize DB: {e}")
+            raise
         finally:
             conn.close()
 
@@ -218,7 +234,7 @@ class SQLiteManager:
                 """
                 SELECT id, filename, created_at 
                 FROM analysis_history 
-                ORDER BY created_at DESC 
+                ORDER BY created_at DESC, id DESC
                 LIMIT ?
                 """,
                 (limit,)
@@ -311,12 +327,12 @@ class SQLiteManager:
             cur = conn.cursor()
             if is_admin:
                 cur.execute(
-                    "SELECT id, filename, user_id, created_at FROM analysis_history ORDER BY created_at DESC LIMIT ?",
+                    "SELECT id, filename, file_hash, user_id, created_at FROM analysis_history ORDER BY created_at DESC, id DESC LIMIT ?",
                     (limit,)
                 )
             else:
                 cur.execute(
-                    "SELECT id, filename, user_id, created_at FROM analysis_history WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                    "SELECT id, filename, file_hash, user_id, created_at FROM analysis_history WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
                     (username, limit)
                 )
             rows = cur.fetchall()

@@ -26,6 +26,8 @@ def chunk_pages(
     chunk_size: int = 900,
     overlap: int = 120,
 ) -> list[dict]:
+    if chunk_size <= 0 or not 0 <= overlap < chunk_size:
+        raise ValueError("Expected 0 <= overlap < chunk_size")
     chunks: list[dict] = []
     for page in pages:
         text = page.get("text", "") or ""

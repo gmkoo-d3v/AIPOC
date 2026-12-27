@@ -43,25 +43,27 @@ def main() -> int:
     pages_path = Path(args.pages)
     questions_path = Path(args.questions)
     pages = _load_pages(pages_path)
-    questions = _load_questions(questions_path)
+    questions = [q for q in _load_questions(questions_path) if str(q.get("question") or "").strip()]
+    if not questions:
+        print("No questions to evaluate.")
+        return 2
 
     client = OpenAIClient()
     if not client.is_available():
-        print("OPENAI_API_KEY not set; skipping.")
-        return 0
+        print("OPENAI_API_KEY not set. Evaluation skipped.")
+        return 2
 
     rag_index = build_index(client, pages)
     if not rag_index:
         print("Failed to build RAG index.")
         return 1
 
+    errors = 0
     hits = 0
     expected_total = 0
 
     for idx, item in enumerate(questions, start=1):
         question = str(item.get("question", "")).strip()
-        if not question:
-            continue
         language = item.get("language", "ko")
         expected = item.get("expected_pages") or item.get("expected_page")
         expected_pages = []
@@ -70,24 +72,28 @@ def main() -> int:
         elif isinstance(expected, int):
             expected_pages = [expected]
 
+        if expected_pages:
+            expected_total += 1
         query_embedding = client.embed_texts([question])
-        if not query_embedding:
+        if not query_embedding or not query_embedding[0]:
+            errors += 1
             print(f"[{idx}] embedding failed")
             continue
         chunks = search_index(rag_index, query_embedding[0], top_k=4)
         context = build_context(chunks)
         response = client.rag_qa(question=question, context=context, language=language)
-        citations = []
-        answer = {}
-        if isinstance(response, dict):
-            citations = response.get("citations") or []
-            answer = response.get("answer") or {}
+        if (not isinstance(response, dict) or not isinstance(response.get("answer"), dict)
+                or not isinstance(response.get("citations"), list)):
+            print(f"[{idx}] invalid answer")
+            errors += 1
+            continue
+        citations = response["citations"]
+        answer = response["answer"]
         filtered = filter_citations(citations, pages, chunks=chunks)
         pages_found = [c.get("page") for c in filtered if c.get("page")]
 
         hit = False
         if expected_pages:
-            expected_total += 1
             hit = any(page in expected_pages for page in pages_found)
             if hit:
                 hits += 1
@@ -103,11 +109,11 @@ def main() -> int:
     if expected_total:
         hit_rate = hits / expected_total
         print(f"hit_rate={hit_rate:.2f} ({hits}/{expected_total})")
-    return 0
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
 
 # Example:
-# python scripts/rag_eval.py --pages tests/fixtures/pdf_sample.json --questions scripts/rag_questions.json
+# python scripts/rag_eval.py --pages documind/tests/fixtures/consent_boilerplate.json --questions path/to/questions.json

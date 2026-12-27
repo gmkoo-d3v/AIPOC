@@ -62,7 +62,7 @@ def extract_ai_candidate(
     page_number: int,
 ) -> dict[str, Any] | None:
     category = result.get("category")
-    if category not in AI_CATEGORIES:
+    if not isinstance(category, str) or category not in AI_CATEGORIES:
         return None
     raw_snippet = str(result.get("evidence_snippet") or "")
     if not raw_snippet.strip():

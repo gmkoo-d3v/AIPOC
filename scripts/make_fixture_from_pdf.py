@@ -67,7 +67,7 @@ def main() -> int:
     parser.add_argument("path", help="PDF file path or directory.")
     parser.add_argument(
         "--output-dir",
-        default=str(ROOT / "tests" / "fixtures"),
+        default=str(ROOT / "documind" / "tests" / "fixtures"),
         help="Output directory for fixture JSON files.",
     )
     parser.add_argument("--max-pages", type=int, default=None)

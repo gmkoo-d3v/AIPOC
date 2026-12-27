@@ -1,4 +1,5 @@
 import re
+from io import BytesIO
 import pdfplumber
 import pytesseract
 from langchain_core.documents import Document  # ✅ 이거 유지
@@ -23,21 +24,27 @@ def clean_text(text: str) -> str:
     return "\n".join(lines)
 
 
-def load_pdf_with_ocr(path: str):
+def load_pdf_with_ocr(path: str | BytesIO):
     docs = []
+    ocr_missing = False
 
     with pdfplumber.open(path) as pdf:
         for i, page in enumerate(pdf.pages):
             text = page.extract_text()
             source = "pdf"
 
-            if not text or len(text.strip()) < 30:
-                image = page.to_image(resolution=300).original
-                text = pytesseract.image_to_string(image, lang="kor+eng")
-                source = "ocr"
-
-            # 🔥 여기서 정제
-            text = clean_text(text)
+            # Text PDFs do not require a local OCR runtime. Keep readable
+            # pages when a mixed PDF also contains an unreadable scanned page.
+            text = (text or "").strip()
+            if len(text) < 30 and not ocr_missing:
+                try:
+                    image = page.to_image(resolution=300).original
+                    ocr = pytesseract.image_to_string(image, lang="kor+eng").strip()
+                    if len(ocr) > len(text):
+                        text = clean_text(ocr) or ocr
+                        source = "ocr"
+                except pytesseract.TesseractNotFoundError:
+                    ocr_missing = True
 
             if text.strip():
                 docs.append(
@@ -50,6 +57,8 @@ def load_pdf_with_ocr(path: str):
                     )
                 )
 
+    if not docs and ocr_missing:
+        raise pytesseract.TesseractNotFoundError()
     return docs
 
 

@@ -18,11 +18,14 @@ def build_context(chunks: list[dict], max_chars: int = 2200) -> str:
         snippet = redact_text(text)
         page = chunk.get("page", chunk.get("page_number", 0))
         chunk_id = chunk.get("chunk_id", "")
-        entry = f"[p{page}|{chunk_id}] {snippet}"
-        if total + len(entry) > max_chars:
+        header = f"[p{page}|{chunk_id}] "
+        separator = 2 if lines else 0
+        remaining = max_chars - total - separator - len(header)
+        if remaining <= 0:
             break
+        entry = header + snippet[:remaining]
         lines.append(entry)
-        total += len(entry)
+        total += separator + len(entry)
     return "\n\n".join(lines)
 
 
@@ -58,7 +61,9 @@ def filter_citations(
         snippet = cite.get("snippet")
         chunk_id = cite.get("chunk_id")
         score = cite.get("score")
-        if not snippet:
+        if not isinstance(snippet, str) or not snippet.strip():
+            continue
+        if chunk_id and chunk_map and str(chunk_id) not in chunk_map:
             continue
         if chunk_id and str(chunk_id) in chunk_map:
             chunk = chunk_map[str(chunk_id)]
@@ -81,7 +86,9 @@ def filter_citations(
                 payload["score"] = float(score)
             filtered.append(payload)
             continue
-        if not page:
+        if isinstance(page, str) and page.isascii() and page.isdigit() and len(page) <= 9:
+            page = int(page)
+        if type(page) is not int or page <= 0:
             continue
         text = page_map.get(page, "")
         if not text:

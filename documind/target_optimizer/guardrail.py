@@ -22,7 +22,7 @@ class TargetGuardrail:
     def __init__(self):
         # 1. Grounding Patterns (Numbers & Dates)
         self.num_pattern = re.compile(r'\d+(?:,\d{3})*(?:\.\d+)?%?') 
-        self.date_pattern = re.compile(r'\d{4}[-./년]\d{2}[-./월]\d{2}?')
+        self.date_pattern = re.compile(r'(?<!\d)\d{4}(?:년\s*\d{1,2}월\s*\d{1,2}일|[-./]\d{1,2}[-./]\d{1,2})(?!\d)')
         
     def verify_all(self, original: str, generated: str) -> bool:
         """

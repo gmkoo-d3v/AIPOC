@@ -15,6 +15,7 @@ import re
 from functools import lru_cache
 
 from ..llm import call_llm
+from ..llm.providers import generation_failed
 from ..llm.config import get_analysis_config, get_default_embedding_provider
 from ..actor_critic import generate_with_critic_loop, OptimizerState
 from .personas import get_persona, STRING_TO_ENUM, PERSONA_GUIDES, TargetPersona
@@ -26,6 +27,12 @@ logger = logging.getLogger(__name__)
 MAX_EXAMPLE_TOKENS = 1000
 MAX_SINGLE_EXAMPLE_LENGTH = 500
 RECALL_SCORE_THRESHOLD = 92
+
+
+def _rewrite_plan(data) -> dict:
+    if not isinstance(data, dict) or not isinstance(data.get("actions"), list):
+        return {"actions": []}
+    return data
 
 
 class TargetOptimizer:
@@ -127,6 +134,8 @@ class TargetOptimizer:
 
     def _split_text(self, text: str, chunk_size: int) -> list:
         """Simple text chunking by character count."""
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
         if len(text) <= chunk_size:
             return [text]
         
@@ -276,7 +285,7 @@ Output a JSON list of rewriting actions:
 """
             logger.info("🧠 [Planner] Generating Plan...")
             plan_json_str = call_llm(self.provider, planner_prompt)
-            plan_data = extract_json(plan_json_str) or {"actions": []}
+            plan_data = _rewrite_plan(extract_json(plan_json_str))
 
             examples_block = self._build_examples_block(text, target_level)
             prompt_template = f"""
@@ -346,7 +355,7 @@ Output ONLY the rewritten text (in Korean, or original language).
         original_text = session.get("original_text", "")
         target_level = session.get("target_level", "")
         analysis_comment = session.get("analysis_comment", "")
-        guardrail = session.get("guardrail")
+        guardrail = session.get("guardrail") or TargetGuardrail()
 
         rewritten_text = state.current_text if state else ""
         analysis = {
@@ -365,12 +374,10 @@ Output ONLY the rewritten text (in Korean, or original language).
             "model_version": session.get("model_version", ""),
         }
 
-        # Skip Guardrail for rollback results (already validated before rollback)
-        is_rollback = state and "ROLLBACK" in (state.message or "")
-        if guardrail and not is_rollback and not guardrail.verify_all(original_text, rewritten_text):
+        # A rollback restores a critic score, not a grounding check.
+        if generation_failed(rewritten_text) or not guardrail.verify_all(original_text, rewritten_text):
             logger.warning("🛡️ [Guardrail] Verification Failed. Executing Fallback...")
             fallback = self._fallback_routine(original_text, [])
-            fallback["analysis"]["comment"] += " | ⚠️ Guardrail Failed -> Fallback"
             return self._ensure_defaults(
                 fallback,
                 original_text,
@@ -430,9 +437,8 @@ Output ONLY the rewritten text (in Korean, or original language).
                 )
             
             rewritten_text = result.get("rewritten_text", "")
-            if not guardrail.verify_all(text, rewritten_text):
+            if generation_failed(rewritten_text) or not guardrail.verify_all(text, rewritten_text):
                 logger.warning("🛡️ [Guardrail] Verification Failed. Executing Fallback...")
-                result["analysis"]["comment"] += " | ⚠️ Guardrail Failed -> Fallback"
                 return self._fallback_routine(text, [])
             
             logger.info("✅ [Guardrail] Verification Passed.")
@@ -556,7 +562,7 @@ Output a JSON list of rewriting actions:
 """
         logger.info("🧠 [Planner] Generating Plan...")
         plan_json_str = call_llm(self.provider, planner_prompt)
-        plan_data = extract_json(plan_json_str) or {"actions": []}
+        plan_data = _rewrite_plan(extract_json(plan_json_str))
         
         # Step 2: Editor
         examples_block = self._build_examples_block(text, target_level)
@@ -694,18 +700,20 @@ Output ONLY the rewritten text (in Korean, or original language).
             logger.info("🚀 Executing Fallback Routine...")
             prompt = f"Rewrite this text to be easier to read. Output ONLY the text.\n\n{text}"
             simple_text = call_llm(self.provider, prompt)
-            
-            if not simple_text or "Error" in simple_text:
-                simple_text = f"Conversion failed. Please refer to the original text."
-                
-        except Exception as e:
-            logger.error(f"⚠️ Fallback Failed: {e}")
-            simple_text = "A critical error occurred during generation."
-            
+
+        except Exception:
+            logger.warning("Fallback request failed")
+            simple_text = None
+
+        if generation_failed(simple_text) or not TargetGuardrail().verify_all(text, simple_text):
+            simple_text = text
+            analysis = {"score": 0, "status": "FAIL", "comment": "원문을 표시합니다. 재작성 결과를 확인할 수 없습니다."}
+        else:
+            analysis = {"score": 0, "status": "FALLBACK", "comment": "재시도 결과입니다. 별도 평가는 하지 않았습니다."}
         return {
             "original_text": text,
             "rewritten_text": simple_text,
-            "analysis": {"score": 3, "comment": "Fallback mode executed"},
+            "analysis": analysis,
             "quizzes": [],
             "keywords": anchors
         }
